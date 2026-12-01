@@ -164,3 +164,11 @@ func TestNewRealityStripsSpiderScheduleFromSpiderX(t *testing.T) {
 		t.Fatal("expected default REALITY hello to keep the fingerprint hybrid share")
 	}
 }
+
+
+func TestRealityClientVersionMatchesCurrentXray(t *testing.T) {
+	// xtls/reality checks SessionId[0:3] against MinClientVer after AEAD open.
+	if Reality_Version_x != 25 || Reality_Version_y != 10 || Reality_Version_z != 15 {
+		t.Fatalf("Reality_Version=%d.%d.%d, want 25.10.15 (current Xray client marker)", Reality_Version_x, Reality_Version_y, Reality_Version_z)
+	}
+}

@@ -43,9 +43,15 @@ import (
 )
 
 var (
-	Reality_Version_x byte = 1
-	Reality_Version_y byte = 8
-	Reality_Version_z byte = 10
+	// Reality_Version_* are written into ClientHello.session_id[0:3]. Current
+	// REALITY servers (xtls/reality) optionally enforce MinClientVer/MaxClientVer
+	// against these bytes after decrypting the auth payload. Shipping the old
+	// 1.8.10 marker makes decrypt-success still fall through to the real
+	// certificate ("processed invalid connection") on panels that require a
+	// modern Xray client. Keep in sync with github.com/xtls/xray-core.
+	Reality_Version_x byte = 25
+	Reality_Version_y byte = 10
+	Reality_Version_z byte = 15
 )
 
 // realityHelloAttempts bounds local ClientHello rebuilds for randomized
