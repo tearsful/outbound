@@ -77,9 +77,12 @@ type Conn struct {
 	reader                     *readWrapper
 	toWriteDirect              bool
 	toReadDirect               bool
-	// disableDirect mirrors Xray CanSpliceCopy=3: when VLESS encryption
-	// (CommonConn / XorConn) sits on TLS/REALITY, never splice to raw TCP.
+	// disableDirect: do not emit/switch to Vision Direct (XorConn path).
 	disableDirect bool
+	// disableTCPSplice mirrors Xray CanSpliceCopy=3: encryption over
+	// TLS/REALITY may still Direct onto the security conn, but must not
+	// splice through to raw TCP.
+	disableTCPSplice bool
 
 	muWrite sync.Mutex
 	muRead  sync.Mutex
@@ -141,6 +144,15 @@ func (vc *Conn) WriteTo(w io.Writer) (n int64, err error) {
 				break
 			}
 		}
+	}
+	// Encryption + TLS/REALITY: Xray CanSpliceCopy=3 — keep copying via the
+	// security conn, never splice to the raw TCP underneath.
+	if vc.disableTCPSplice {
+		if vc.Conn == nil {
+			return n, nil
+		}
+		_n, err := io.Copy(w, vc.Conn)
+		return n + _n, err
 	}
 	// It is safe to get the TCPConn here, because directRead == true.
 	conn, _ := getUnderlayTCPConnUnixConn(vc.Conn)

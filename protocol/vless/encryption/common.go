@@ -227,7 +227,9 @@ func DecodeHeader(h []byte) (l int, err error) {
 	if h[0] != 23 || h[1] != 3 || h[2] != 3 {
 		l = 0
 	}
-	if l < 17 || l > 17000 {
+	// TLS 1.3 max record: 16384 + 256 (RFC 8446 §5.2). Message text is relied
+	// on by client's 0-RTT recovery path ("invalid header: ").
+	if l < 17 || l > 16640 {
 		err = fmt.Errorf("invalid header: %v", h[:5])
 	}
 	return

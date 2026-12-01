@@ -67,8 +67,11 @@ func TestVisionNewConnAcceptsCommonConnOverTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn with CommonConn: %v", err)
 	}
-	if !vc.disableDirect {
-		t.Fatal("expected disableDirect when CommonConn is present")
+	if !vc.disableTCPSplice {
+		t.Fatal("expected disableTCPSplice when CommonConn sits on TLS")
+	}
+	if vc.disableDirect {
+		t.Fatal("Direct onto TLS/REALITY should remain allowed (Xray UnwrapRawConn)")
 	}
 	if vc.input == nil || vc.rawInput == nil {
 		t.Fatal("expected CommonConn input/rawInput wired")
@@ -76,20 +79,20 @@ func TestVisionNewConnAcceptsCommonConnOverTLS(t *testing.T) {
 	if _, ok := vc.tlsConn.(*tls.Conn); !ok {
 		t.Fatalf("tlsConn=%T, want *tls.Conn for version check", vc.tlsConn)
 	}
+	if _, ok := vc.Conn.(*tls.Conn); !ok {
+		t.Fatalf("Conn=%T, want *tls.Conn for Direct I/O (not raw TCP)", vc.Conn)
+	}
 }
 
-func TestVisionNewConnAcceptsCommonConnOverPlainTCP(t *testing.T) {
-	// CommonConn over plain TCP: NewConn should still succeed (RAW path) with nil tlsConn.
+func TestVisionNewConnRejectsCommonConnOverPlainTCP(t *testing.T) {
+	// Xray requires TLS/REALITY under Vision; RAW TCP under CommonConn is rejected.
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
 	cc := encryption.NewCommonConn(&netproxy.FakeNetConn{Conn: a}, true)
-	vc, err := NewConn(cc, make([]byte, 16))
-	if err != nil {
-		t.Fatalf("RAW CommonConn should be accepted: %v", err)
-	}
-	if !vc.disableDirect {
-		t.Fatal("expected disableDirect")
+	_, err := NewConn(cc, make([]byte, 16))
+	if err == nil {
+		t.Fatal("expected error for CommonConn without TLS/REALITY underlay")
 	}
 }
 

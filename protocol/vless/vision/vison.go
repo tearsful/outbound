@@ -1,4 +1,10 @@
 // Package vision implements VLESS flow `xtls-rprx-vision` introduced by Xray-core.
+//
+// CommonConn handling follows Xray-core (used by 3x-ui):
+//   - AccessTLSBuffers reflects CommonConn.input / rawInput
+//   - Vision "Direct" peels only the encryption layer (UnwrapRawConn with
+//     isEncryption=true), continuing on TLS/REALITY — never raw TCP under them
+//   - XorConn must not be penetrated; TCP splice is disabled (CanSpliceCopy=3)
 package vision
 
 import (
@@ -32,12 +38,9 @@ func NewConn(conn netproxy.Conn, userUUID []byte) (*Conn, error) {
 		readFilterUUID:             true,
 		writeFilterApplicationData: true,
 	}
-	c.writer = &writeWrapper{
-		vision: c,
-	}
-	c.reader = &readWrapper{
-		vision: c,
-	}
+	c.writer = &writeWrapper{vision: c}
+	c.reader = &readWrapper{vision: c}
+
 	var t reflect.Type
 	var p unsafe.Pointer
 
@@ -46,21 +49,33 @@ func NewConn(conn netproxy.Conn, userUUID []byte) (*Conn, error) {
 	ic := resolveVisionLayer(conn)
 	switch v := ic.(type) {
 	case *encryption.CommonConn:
-		// Match Xray: CanSpliceCopy=3 when CommonConn sits on TLS/REALITY or XorConn.
-		// Never switch to raw-TCP direct write (would bypass AEAD).
-		c.disableDirect = true
+		// Xray outbound: target = commonConn for buffers; UnwrapRawConn peels
+		// encryption once then keeps TLS/REALITY (or returns XorConn as-is).
 		under := resolveVisionLayer(v.Conn)
 		if xc, ok := under.(*encryption.XorConn); ok {
-			under = resolveVisionLayer(xc.Conn)
+			// full-random xorConn should not be penetrated (Xray UnwrapRawConn)
+			c.Conn = &netproxy.FakeNetConn{Conn: xc}
+			c.disableTCPSplice = true
+			c.disableDirect = true // keep traffic on overlay/AEAD+xor; no Direct switch
+			if tlsUnder := resolveVisionLayer(xc.Conn); tlsUnder != nil {
+				if _, tlsConn, err := visionSecurityConn(tlsUnder); err == nil {
+					c.tlsConn = tlsConn
+				}
+			}
+		} else {
+			sec, tlsConn, err := visionSecurityConn(under)
+			if err != nil {
+				return nil, err
+			}
+			// Direct reads/writes use the security conn itself (TLS/REALITY),
+			// matching Xray UnwrapRawConn(isEncryption=true) — NOT NetConn()/TCP.
+			c.Conn = sec
+			c.tlsConn = tlsConn
+			c.disableTCPSplice = true // CanSpliceCopy=3 when encryption + security
 		}
-		netc, tlsConn, err := visionTLSFrom(under)
-		if err != nil {
-			return nil, err
-		}
-		c.Conn = netc
-		c.tlsConn = tlsConn
 		t = reflect.TypeOf(v).Elem()
 		p = unsafe.Pointer(v)
+
 	case *gotls.Conn:
 		c.Conn = v.NetConn()
 		c.tlsConn = v
@@ -79,10 +94,19 @@ func NewConn(conn netproxy.Conn, userUUID []byte) (*Conn, error) {
 	default:
 		return nil, fmt.Errorf("XTLS only supports TLS and REALITY directly for now: %T", ic)
 	}
-	i, _ := t.FieldByName("input")
-	r, _ := t.FieldByName("rawInput")
+
+	i, ok1 := t.FieldByName("input")
+	r, ok2 := t.FieldByName("rawInput")
+	if !ok1 || !ok2 {
+		return nil, fmt.Errorf("XTLS Vision: missing input/rawInput on %s", t.String())
+	}
 	c.input = (*bytes.Reader)(unsafe.Add(p, i.Offset))
-	c.rawInput = (*bytes.Buffer)(unsafe.Add(p, r.Offset))
+	if r.Type.Kind() == reflect.Pointer {
+		// newer TLS libs may hold *bytes.Buffer; CommonConn uses value Buffer
+		c.rawInput = *(**bytes.Buffer)(unsafe.Add(p, r.Offset))
+	} else {
+		c.rawInput = (*bytes.Buffer)(unsafe.Add(p, r.Offset))
+	}
 	return c, nil
 }
 
@@ -109,20 +133,17 @@ func resolveVisionLayer(conn netproxy.Conn) netproxy.Conn {
 	return cur
 }
 
-func visionTLSFrom(under netproxy.Conn) (net.Conn, netproxy.Conn, error) {
+// visionSecurityConn returns the TLS/REALITY conn used for Vision Direct I/O
+// (the security layer itself) plus the conn used for TLS 1.3 version checks.
+func visionSecurityConn(under netproxy.Conn) (net.Conn, netproxy.Conn, error) {
 	switch v := under.(type) {
 	case *gotls.Conn:
-		return v.NetConn(), v, nil
+		return v, v, nil
 	case *utls.UConn:
-		return v.NetConn(), v, nil
+		return v, v, nil
 	case *tls.RealityUConn:
-		return v.NetConn(), v.UConn, nil
+		return v, v.UConn, nil
 	default:
-		// Encryption over a non-TLS underlay (rare RAW path): still allow Vision
-		// padding against CommonConn buffers; version check is skipped when tlsConn is nil.
-		if nc, ok := under.(net.Conn); ok {
-			return nc, nil, nil
-		}
-		return &netproxy.FakeNetConn{Conn: under}, nil, nil
+		return nil, nil, fmt.Errorf("XTLS only supports TLS and REALITY directly for now: %T", under)
 	}
 }
