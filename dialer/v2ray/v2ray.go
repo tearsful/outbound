@@ -321,7 +321,8 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		return nil, nil, fmt.Errorf("%w: network: %v", dialer.UnexpectedFieldErr, s.Net)
 	}
 
-	// 保留完整 encryption（含 NFS 公钥）；同时抽出 .0rtt./.1rtt. 后的 remnant 供兼容解析
+	// 保留完整 encryption（含 NFS 公钥）；同时抽出 .0rtt./.1rtt. 后的 remnant 供兼容解析。
+	// 注意：remnant 是 padding/NFS 公钥，不是 0-RTT ticket，切勿写入 o0rtt。
 	baseEnc := s.Encryption
 	extra := map[string]string{}
 	for _, marker := range []string{".0rtt.", ".1rtt."} {
@@ -329,9 +330,6 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			parts := strings.SplitN(s.Encryption, marker, 2)
 			if len(parts) == 2 && parts[1] != "" {
 				extra["encryption_remnant"] = parts[1]
-				// 兼容旧字段名：历史上误把密钥塞进 o0rtt
-				extra["o0rtt"] = parts[1]
-				s.O0rttToken = parts[1]
 			}
 			break
 		}
@@ -354,7 +352,7 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		} else if s.Host != "" {
 			extra["xhttp.serverName"] = s.Host
 		}
-		if s.AllowInsecure || option.AllowInsecure {
+		if s.AllowInsecure || (option != nil && option.AllowInsecure) {
 			extra["xhttp.allowInsecure"] = "1"
 		}
 	}

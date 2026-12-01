@@ -4,6 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"strings"
 	"testing"
 
 	"github.com/tearsful/outbound/protocol"
@@ -43,8 +44,8 @@ func TestDialerWiresFullEncryptionKeys(t *testing.T) {
 	}
 }
 
-func TestDialerDefersPQEWithoutKeys(t *testing.T) {
-	d, err := NewDialer(nil, protocol.Header{
+func TestDialerRejectsMLKEMWithoutKeys(t *testing.T) {
+	_, err := NewDialer(nil, protocol.Header{
 		ProxyAddress: "127.0.0.1:443",
 		Password:     "12203a60-7e88-4930-b778-a9fa80c911e5",
 		IsClient:     true,
@@ -52,15 +53,12 @@ func TestDialerDefersPQEWithoutKeys(t *testing.T) {
 		Feature2:     "mlkem768x25519plus.native.0rtt",
 		Feature3:     "tcp",
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("expected error when MLKEM encryption has no NFS public keys")
 	}
-	vd := d.(*Dialer)
-	if vd.pqeEncryption != nil {
-		t.Fatal("PQE should be deferred when keys are missing")
-	}
-	if err := vd.ensurePQE(nil); err == nil {
-		t.Fatal("ensurePQE should fail without keys")
+	if !strings.Contains(err.Error(), "missing nfs public keys") &&
+		!strings.Contains(err.Error(), "post-quantum encryption") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

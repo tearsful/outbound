@@ -152,6 +152,10 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 			if len(parsedNfsKeys) == 0 {
 				parsedNfsKeys = keys
 			}
+			// remnant 常被旧链路误标为 o0rtt；解析出密钥后清掉，避免污染真实 ticket 字段
+			if len(keys) > 0 && o0rttToken == encryptionRemnant {
+				o0rttToken = ""
+			}
 		}
 	}
 	// 兼容：旧链路把 encryption 密钥误塞进 o0rtt
@@ -173,9 +177,10 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 	}
 
-	// 初始化 Post-Quantum Encryption；缺密钥时延迟到拨号（例如 XHTTP 返回 X-NfsPKeys）
+	// 初始化 Post-Quantum Encryption。与 Xray 一致：mlkem 模式必须在创建时具备 NFS 公钥
+	//（来自 encryption= 内嵌、Extra NfsPKeys / remnant）。缺钥则直接失败，避免导入成功却拨号 EOF。
 	var pqeEncryption *encryption.PostQuantumEncryption
-	if encryption.IsMLKEMEncryption(encryptionMode) && len(parsedNfsKeys) > 0 {
+	if encryption.IsMLKEMEncryption(encryptionMode) {
 		pqeEncryption, err = encryption.NewPostQuantumEncryption(encryptionMode, parsedNfsKeys, pqePadding)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize post-quantum encryption: %v", err)
