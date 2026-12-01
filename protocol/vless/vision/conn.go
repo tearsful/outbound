@@ -77,6 +77,9 @@ type Conn struct {
 	reader                     *readWrapper
 	toWriteDirect              bool
 	toReadDirect               bool
+	// disableDirect mirrors Xray CanSpliceCopy=3: when VLESS encryption
+	// (CommonConn / XorConn) sits on TLS/REALITY, never splice to raw TCP.
+	disableDirect bool
 
 	muWrite sync.Mutex
 	muRead  sync.Mutex
@@ -323,16 +326,18 @@ func (vc *Conn) write(p []byte) (err error) {
 		if err != nil {
 			return err
 		}
-		if tlsConn, ok := vc.tlsConn.(*gotls.Conn); ok {
-			if tlsConn.ConnectionState().Version != gotls.VersionTLS13 {
-				return ErrNotTLS13
+		if vc.tlsConn != nil {
+			if tlsConn, ok := vc.tlsConn.(*gotls.Conn); ok {
+				if tlsConn.ConnectionState().Version != gotls.VersionTLS13 {
+					return ErrNotTLS13
+				}
+			} else if utlsConn, ok := vc.tlsConn.(*utls.UConn); ok {
+				if utlsConn.ConnectionState().Version != utls.VersionTLS13 {
+					return ErrNotTLS13
+				}
+			} else {
+				return fmt.Errorf("XTLS Vision unexpected tls conn type: %T", vc.tlsConn)
 			}
-		} else if utlsConn, ok := vc.tlsConn.(*utls.UConn); ok {
-			if utlsConn.ConnectionState().Version != utls.VersionTLS13 {
-				return ErrNotTLS13
-			}
-		} else {
-			panic("fixme")
 		}
 		vc.tlsConn = nil
 		return nil
@@ -352,7 +357,7 @@ func (vc *Conn) write(p []byte) (err error) {
 			vc.packetsToFilter = 0
 		} else if len(p) > 6 && bytes.Equal(p[:3], tlsApplicationDataStart) || vc.packetsToFilter <= 0 {
 			command = commandPaddingEnd
-			if vc.enableXTLS {
+			if vc.enableXTLS && !vc.disableDirect {
 				command = commandPaddingDirect
 				vc.toWriteDirect = true
 			}
@@ -383,7 +388,7 @@ func (vc *Conn) write(p []byte) (err error) {
 			command = commandPaddingContinue
 			if len(p) > 6 && bytes.Equal(p[:3], tlsApplicationDataStart) || vc.packetsToFilter <= 0 {
 				command = commandPaddingEnd
-				if vc.enableXTLS {
+				if vc.enableXTLS && !vc.disableDirect {
 					command = commandPaddingDirect
 					vc.toWriteDirect = true
 				}

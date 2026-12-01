@@ -38,6 +38,14 @@ func NewXorConn(conn netproxy.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip 
 	}
 }
 
+// IntrinsicConn peels the xor masking layer.
+func (c *XorConn) IntrinsicConn() netproxy.Conn {
+	if c == nil {
+		return nil
+	}
+	return c.Conn
+}
+
 func (c *XorConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil

@@ -143,6 +143,18 @@ func (conn *FakeNetConn) UnderlyingConn() net.Conn {
 	return nil
 }
 
+// IntrinsicConn peels this adapter so Vision / capability checks reach the
+// wrapped TLS/REALITY conn (or the next IntrinsicConn provider).
+func (conn *FakeNetConn) IntrinsicConn() Conn {
+	if conn == nil {
+		return nil
+	}
+	if ic, ok := conn.Conn.(interface{ IntrinsicConn() Conn }); ok {
+		return ic.IntrinsicConn()
+	}
+	return conn.Conn
+}
+
 func (conn *FakeNetConn) LocalAddr() net.Addr {
 	return conn.LAddr
 }

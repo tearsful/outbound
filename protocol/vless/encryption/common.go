@@ -45,6 +45,17 @@ func NewCommonConn(conn netproxy.Conn, useAES bool) *CommonConn {
 	}
 }
 
+// IntrinsicConn peels the PQ AEAD layer so Vision/capability checks can reach
+// the underlay (TLS/REALITY). Vision itself must stop at *CommonConn for
+// input/rawInput reflection (Xray AccessTLSBuffers), then peel further only
+// for the TLS 1.3 version check.
+func (c *CommonConn) IntrinsicConn() netproxy.Conn {
+	if c == nil {
+		return nil
+	}
+	return c.Conn
+}
+
 func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
