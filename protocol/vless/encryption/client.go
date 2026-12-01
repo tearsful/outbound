@@ -43,16 +43,19 @@ func (i *ClientInstance) Init(nfsPKeysBytes [][]byte, xorMode, seconds uint32, p
 	i.NfsPKeysBytes = nfsPKeysBytes
 	i.Hash32s = make([][32]byte, l)
 	for j, k := range nfsPKeysBytes {
-		if len(k) == 32 {
+		switch len(k) {
+		case 32:
 			if i.NfsPKeys[j], err = ecdh.X25519().NewPublicKey(k); err != nil {
 				return
 			}
 			i.RelaysLength += 32 + 32
-		} else {
+		case 1184:
 			if i.NfsPKeys[j], err = mlkem.NewEncapsulationKey768(k); err != nil {
 				return
 			}
 			i.RelaysLength += 1088 + 32
+		default:
+			return fmt.Errorf("unsupported nfs public key length: %d (want 32 or 1184)", len(k))
 		}
 		i.Hash32s[j] = blake3.Sum256(k)
 	}
@@ -157,7 +160,9 @@ func (i *ClientInstance) Handshake(conn netproxy.Conn) (*CommonConn, error) {
 	if _, err := io.ReadFull(conn, encryptedPfsPublicKey); err != nil {
 		return nil, fmt.Errorf("failed to read encrypted PFS public key: %w", err)
 	}
-	nfsAEAD.Open(encryptedPfsPublicKey[:0], MaxNonce, encryptedPfsPublicKey, nil)
+	if _, err := nfsAEAD.Open(encryptedPfsPublicKey[:0], MaxNonce, encryptedPfsPublicKey, nil); err != nil {
+		return nil, fmt.Errorf("failed to decrypt PFS public key: %w", err)
+	}
 	mlkem768Key, err := mlkem768DKey.Decapsulate(encryptedPfsPublicKey[:1088])
 	if err != nil {
 		return nil, err

@@ -47,62 +47,68 @@ func ParseClientEncryption(raw string) (*ClientEncryption, error) {
 		return nil, fmt.Errorf("unsupported encryption rtt mode: %s", s[2])
 	}
 
-	padding := 0
-	for _, r := range s[3:] {
-		if len(r) < 20 {
-			padding += len(r) + 1
-			continue
-		}
-		b, err := decodeKey(r)
-		if err != nil || (len(b) != 32 && len(b) != 1184) {
-			return nil, fmt.Errorf("invalid encryption nfs public key")
-		}
-	}
-
 	// Strip "mlkem768x25519plus." + mode + "." + rtt[+ "."]
 	prefix := "mlkem768x25519plus." + s[1] + "." + s[2]
 	rest := strings.TrimPrefix(raw, prefix)
 	rest = strings.TrimPrefix(rest, ".")
-	if padding > 0 {
-		if padding-1 > len(rest) {
-			return nil, fmt.Errorf("invalid encryption padding")
-		}
-		out.Padding = rest[:padding-1]
-		rest = rest[padding:]
+	pad, keys, err := ParseEncryptionTrailing(rest)
+	if err != nil {
+		return nil, err
 	}
-	if rest != "" {
-		keys, err := ParseNfsPKeysDotBase64(rest)
-		if err != nil {
-			return nil, err
-		}
-		out.NfsPKeys = keys
-	}
+	out.Padding = pad
+	out.NfsPKeys = keys
 	out.Enabled = true
 	return out, nil
 }
 
 // ParseNfsPKeysDotBase64 parses Xray-style "."-separated base64url NFS keys.
 func ParseNfsPKeysDotBase64(csv string) ([][]byte, error) {
-	if strings.TrimSpace(csv) == "" {
-		return nil, nil
+	_, keys, err := ParseEncryptionTrailing(csv)
+	return keys, err
+}
+
+// ParseEncryptionTrailing parses the trailing segment after 0rtt/1rtt:
+// optional padding params (segments < 20 chars) then NFS public keys.
+func ParseEncryptionTrailing(rest string) (padding string, keys [][]byte, err error) {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "", nil, nil
 	}
-	parts := strings.Split(csv, ".")
-	keys := make([][]byte, 0, len(parts))
-	for _, p := range parts {
+	parts := strings.Split(rest, ".")
+	padLen := 0
+	for _, r := range parts {
+		if len(r) < 20 {
+			padLen += len(r) + 1
+			continue
+		}
+		break
+	}
+	body := rest
+	if padLen > 0 {
+		if padLen-1 > len(rest) {
+			return "", nil, fmt.Errorf("invalid encryption padding")
+		}
+		padding = rest[:padLen-1]
+		body = rest[padLen:]
+	}
+	if body == "" {
+		return padding, nil, nil
+	}
+	for _, p := range strings.Split(body, ".") {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		b, err := decodeKey(p)
-		if err != nil {
-			return nil, err
+		b, derr := decodeKey(p)
+		if derr != nil {
+			return "", nil, derr
 		}
 		if len(b) != 32 && len(b) != 1184 {
-			return nil, fmt.Errorf("unsupported nfs key length: %d", len(b))
+			return "", nil, fmt.Errorf("unsupported nfs key length: %d", len(b))
 		}
 		keys = append(keys, b)
 	}
-	return keys, nil
+	return padding, keys, nil
 }
 
 func decodeKey(p string) ([]byte, error) {

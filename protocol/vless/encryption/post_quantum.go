@@ -22,9 +22,10 @@ func NewPostQuantumEncryption(encryptionMode string, nfsPKeys [][]byte, padding 
 		return nil, fmt.Errorf("encryption disabled")
 	}
 
-	keys := nfsPKeys
+	// Prefer keys embedded in encryption= (Xray style); Extra/NfsPKeys are fallback.
+	keys := cfg.NfsPKeys
 	if len(keys) == 0 {
-		keys = cfg.NfsPKeys
+		keys = nfsPKeys
 	}
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("missing nfs public keys for %s", encryptionMode)

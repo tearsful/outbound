@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/tearsful/outbound/netproxy"
 	"github.com/tearsful/outbound/protocol"
@@ -53,6 +54,8 @@ type Dialer struct {
 	fallbackManager *FallbackManager
 	// Post-Quantum Encryption 支持
 	pqeEncryption *encryption.PostQuantumEncryption
+	pqeMu         sync.Mutex
+	pqePadding    string
 	mldsa65Auth   *encryption.MLDSA65Auth
 	// XHTTP 传输支持
 	transportType string
@@ -137,31 +140,45 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 	}
 
 	var parsedNfsKeys [][]byte
+	var pqePadding string
 	if keys, err := ParseNfsPKeysCSVBase64(nfsPKeysCsv); err == nil {
 		parsedNfsKeys = keys
 	}
-	if len(parsedNfsKeys) == 0 && encryptionRemnant != "" {
-		if keys, err := encryption.ParseNfsPKeysDotBase64(encryptionRemnant); err == nil {
-			parsedNfsKeys = keys
+	if encryptionRemnant != "" {
+		if pad, keys, err := encryption.ParseEncryptionTrailing(encryptionRemnant); err == nil {
+			if pqePadding == "" {
+				pqePadding = pad
+			}
+			if len(parsedNfsKeys) == 0 {
+				parsedNfsKeys = keys
+			}
 		}
 	}
 	// 兼容：旧链路把 encryption 密钥误塞进 o0rtt
 	if len(parsedNfsKeys) == 0 && o0rttToken != "" {
-		if keys, err := encryption.ParseNfsPKeysDotBase64(o0rttToken); err == nil && len(keys) > 0 {
+		if pad, keys, err := encryption.ParseEncryptionTrailing(o0rttToken); err == nil && len(keys) > 0 {
 			parsedNfsKeys = keys
+			if pqePadding == "" {
+				pqePadding = pad
+			}
 			o0rttToken = ""
 		}
 	}
+	if cfg, perr := encryption.ParseClientEncryption(encryptionMode); perr == nil {
+		if pqePadding == "" {
+			pqePadding = cfg.Padding
+		}
+		if len(cfg.NfsPKeys) > 0 {
+			parsedNfsKeys = cfg.NfsPKeys
+		}
+	}
 
-	// 初始化 Post-Quantum Encryption（Xray 兼容：密钥来自 encryption 串或 Extra）
+	// 初始化 Post-Quantum Encryption；缺密钥时延迟到拨号（例如 XHTTP 返回 X-NfsPKeys）
 	var pqeEncryption *encryption.PostQuantumEncryption
-	if encryption.IsMLKEMEncryption(encryptionMode) {
-		pqeEncryption, err = encryption.NewPostQuantumEncryption(encryptionMode, parsedNfsKeys, "")
+	if encryption.IsMLKEMEncryption(encryptionMode) && len(parsedNfsKeys) > 0 {
+		pqeEncryption, err = encryption.NewPostQuantumEncryption(encryptionMode, parsedNfsKeys, pqePadding)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize post-quantum encryption: %v", err)
-		}
-		if cfg, perr := encryption.ParseClientEncryption(encryptionMode); perr == nil && len(cfg.NfsPKeys) > 0 {
-			parsedNfsKeys = cfg.NfsPKeys
 		}
 	}
 
@@ -235,6 +252,7 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		fallbacks:       fallbacks,
 		fallbackManager: fallbackManager,
 		pqeEncryption:   pqeEncryption,
+		pqePadding:      pqePadding,
 		mldsa65Auth:     mldsa65Auth,
 		transportType:   transportType,
 		xhttpConfig:     xhttpConfig,
@@ -242,6 +260,47 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		pqv:             pqv,
 		nfsKeys:         parsedNfsKeys,
 	}, nil
+}
+
+// ensurePQE lazily initializes PQ encryption once NFS public keys are available.
+func (d *Dialer) ensurePQE(extraKeys [][]byte) error {
+	if d == nil || !encryption.IsMLKEMEncryption(d.encryption) {
+		return nil
+	}
+	d.pqeMu.Lock()
+	defer d.pqeMu.Unlock()
+	if d.pqeEncryption != nil {
+		return nil
+	}
+	keys := d.nfsKeys
+	if len(keys) == 0 {
+		keys = extraKeys
+	}
+	if len(keys) == 0 {
+		if cached, ok := defaultNfsKeyCache.Get(d.proxyAddress); ok {
+			keys = cached
+		}
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("missing nfs public keys for %s", d.encryption)
+	}
+	pqe, err := encryption.NewPostQuantumEncryption(d.encryption, keys, d.pqePadding)
+	if err != nil {
+		return err
+	}
+	d.nfsKeys = keys
+	d.pqeEncryption = pqe
+	return nil
+}
+
+func (d *Dialer) handshakePQE(conn netproxy.Conn) (netproxy.Conn, error) {
+	if d == nil || !encryption.IsMLKEMEncryption(d.encryption) {
+		return conn, nil
+	}
+	if err := d.ensurePQE(nil); err != nil {
+		return nil, err
+	}
+	return d.pqeEncryption.Handshake(conn)
 }
 
 func (d *Dialer) DialTcp(ctx context.Context, addr string) (c netproxy.Conn, err error) {
@@ -289,8 +348,8 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 		}
 
 		// 如果使用 Post-Quantum Encryption，执行握手并替换底层连接
-		if d.pqeEncryption != nil {
-			conn, err = d.pqeEncryption.Handshake(conn)
+		if encryption.IsMLKEMEncryption(d.encryption) {
+			conn, err = d.handshakePQE(conn)
 			if err != nil {
 				return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
 			}
@@ -350,6 +409,7 @@ func (d *Dialer) dialXHTTP(ctx context.Context, magicNetwork netproxy.MagicNetwo
 				return
 			}
 			defaultNfsKeyCache.Set(d.proxyAddress, keys)
+			_ = d.ensurePQE(keys)
 		}
 	}
 
@@ -371,8 +431,8 @@ func (d *Dialer) dialXHTTP(ctx context.Context, magicNetwork netproxy.MagicNetwo
 		return nil, fmt.Errorf("XHTTP dial failed: %v", err)
 	}
 
-	if d.pqeEncryption != nil {
-		conn, err = d.pqeEncryption.Handshake(conn)
+	if encryption.IsMLKEMEncryption(d.encryption) {
+		conn, err = d.handshakePQE(conn)
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
