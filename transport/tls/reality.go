@@ -35,6 +35,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/tearsful/outbound/netproxy"
 	"github.com/tearsful/outbound/pkg/logger"
 	utls "github.com/refraction-networking/utls"
@@ -101,9 +102,10 @@ func realitySealAuth(hello *utls.PubClientHelloMsg, authKey []byte) error {
 
 type RealityUConn struct {
 	*utls.UConn
-	ServerName string
-	AuthKey    []byte
-	Verified   bool
+	ServerName    string
+	AuthKey       []byte
+	Verified      bool
+	Mldsa65Verify []byte // optional PQ cert extra verification (Xray pqv / mldsa65Verify)
 }
 
 var (
@@ -158,8 +160,26 @@ func (c *RealityUConn) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [
 		h := hmac.New(sha512.New, c.AuthKey)
 		h.Write(pub)
 		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
-			c.Verified = true
-			return nil
+			// Match Xray: when mldsa65Verify/pqv is set, HMAC alone is not enough.
+			if len(c.Mldsa65Verify) > 0 {
+				if len(certs[0].Extensions) > 0 &&
+					c.HandshakeState.Hello != nil && c.HandshakeState.ServerHello != nil {
+					h.Write(c.HandshakeState.Hello.Raw)
+					h.Write(c.HandshakeState.ServerHello.Raw)
+					verify, uerr := mldsa65.Scheme().UnmarshalBinaryPublicKey(c.Mldsa65Verify)
+					if uerr == nil {
+						if pk, ok := verify.(*mldsa65.PublicKey); ok &&
+							mldsa65.Verify(pk, h.Sum(nil), nil, certs[0].Extensions[0].Value) {
+							c.Verified = true
+							return nil
+						}
+					}
+				}
+				// HMAC matched but ML-DSA failed — fall through to std verify (usually fails).
+			} else {
+				c.Verified = true
+				return nil
+			}
 		}
 	}
 	opts := x509.VerifyOptions{
@@ -187,6 +207,8 @@ type Reality struct {
 	spiderY     []int64
 	// clientVer is written to SessionId[0:3]. Override with link ver=/xver=.
 	clientVer [3]byte
+	// mldsa65Verify is the optional ML-DSA-65 public key (share-link pqv=).
+	mldsa65Verify []byte
 
 	// pqHybrid remembers whether this server authenticated with the
 	// fingerprint's original ClientHello (keeping X25519MLKEM768). Default is
@@ -302,6 +324,24 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	if err != nil {
 		return nil, fmt.Errorf("REALITY: publicKey == nil: %w", err)
 	}
+	// pqv / mldsa65Verify: ML-DSA-65 public key for Reality cert extra verification.
+	pqv := query.Get("pqv")
+	if pqv == "" {
+		pqv = query.Get("mldsa65Verify")
+	}
+	if pqv != "" {
+		raw, derr := base64.RawURLEncoding.DecodeString(pqv)
+		if derr != nil {
+			raw, derr = base64.URLEncoding.DecodeString(pqv)
+		}
+		if derr != nil {
+			return nil, fmt.Errorf("invalid reality pqv/mldsa65Verify: %w", derr)
+		}
+		if len(raw) != 1952 {
+			return nil, fmt.Errorf("invalid reality pqv length: got %d, want 1952", len(raw))
+		}
+		x.mldsa65Verify = raw
+	}
 	x.spiderX, _ = url.QueryUnescape(query.Get("spx"))
 	_fingerprint := query.Get("fp")
 
@@ -377,7 +417,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 		retryHybrid := false
 		hybridHello := x.pqHybrid.Load()
 	retryHandshake:
-		uConn := &RealityUConn{}
+		uConn := &RealityUConn{Mldsa65Verify: x.mldsa65Verify}
 		utlsConfig := &utls.Config{
 			VerifyPeerCertificate:  uConn.VerifyPeerCertificate,
 			ServerName:             x.serverName,

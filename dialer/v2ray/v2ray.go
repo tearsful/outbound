@@ -292,16 +292,24 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 			if sni == "" {
 				sni = s.Host
 			}
+			q := url.Values{
+				"sni": []string{sni},
+				"fp":  []string{s.Fingerprint},
+				"sid": []string{s.ShortId},
+				"pbk": []string{s.PublicKey},
+				"spx": []string{s.SpiderX},
+			}
+			// Xray share-link pqv is ML-DSA-65 verify key for Reality cert check.
+			if s.Pqv != "" {
+				q.Set("pqv", s.Pqv)
+			}
+			if s.Mldsa65Verify != "" {
+				q.Set("mldsa65Verify", s.Mldsa65Verify)
+			}
 			u := url.URL{
-				Scheme: "reality",
-				Host:   net.JoinHostPort(s.Add, s.Port),
-				RawQuery: url.Values{
-					"sni": []string{sni},
-					"fp":  []string{s.Fingerprint},
-					"sid": []string{s.ShortId},
-					"pbk": []string{s.PublicKey},
-					"spx": []string{s.SpiderX},
-				}.Encode(),
+				Scheme:   "reality",
+				Host:     net.JoinHostPort(s.Add, s.Port),
+				RawQuery: q.Encode(),
 			}
 			var err error
 			d, err = tls.NewReality(u.String(), d)
