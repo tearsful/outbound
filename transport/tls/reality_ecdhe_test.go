@@ -160,4 +160,7 @@ func TestNewRealityStripsSpiderScheduleFromSpiderX(t *testing.T) {
 	if r.spiderY[0] != 1 || r.spiderY[1] != 2 || r.spiderY[2] != 3 || r.spiderY[3] != 3 {
 		t.Fatalf("unexpected spiderY %#v", r.spiderY)
 	}
+	if !r.pqHybrid.Load() {
+		t.Fatal("expected default REALITY hello to keep the fingerprint hybrid share")
+	}
 }

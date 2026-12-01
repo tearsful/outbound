@@ -314,6 +314,10 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	x.spiderX = tmpU.String()
 	// x.infoWriter = logger.Logger.WriterLevel(logrus.TraceLevel)
 	// logrus.Printf("%#v", x)
+	// Match current Xray: keep the fingerprint hello, including X25519MLKEM768.
+	// Stripping that share makes current REALITY servers answer with the real
+	// certificate ("processed invalid connection"). Classic shape is only a fallback.
+	x.pqHybrid.Store(true)
 	return x, nil
 }
 
