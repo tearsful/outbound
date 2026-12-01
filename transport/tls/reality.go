@@ -43,16 +43,32 @@ import (
 )
 
 var (
-	// Reality_Version_* are written into ClientHello.session_id[0:3]. Current
-	// REALITY servers (xtls/reality) optionally enforce MinClientVer/MaxClientVer
-	// against these bytes after decrypting the auth payload. Shipping the old
-	// 1.8.10 marker makes decrypt-success still fall through to the real
-	// certificate ("processed invalid connection") on panels that require a
-	// modern Xray client. Keep in sync with github.com/xtls/xray-core.
+	// Reality_Version_* are the default ClientHello.session_id[0:3] marker when
+	// the link does not set ver=/xver=. xtls/reality may enforce MinClientVer /
+	// MaxClientVer against these bytes after AEAD open; the old 1.8.10 default
+	// failed that check on modern panels. Per-dialer overrides come from the
+	// reality URL (ver=x.y.z) so callers are not locked to one Xray release.
 	Reality_Version_x byte = 25
 	Reality_Version_y byte = 10
 	Reality_Version_z byte = 15
 )
+
+// parseRealityClientVersion parses "x.y.z" (each 0-255) for SessionId[0:3].
+func parseRealityClientVersion(s string) ([3]byte, error) {
+	var out [3]byte
+	parts := strings.Split(strings.TrimSpace(s), ".")
+	if len(parts) != 3 {
+		return out, fmt.Errorf("want x.y.z")
+	}
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 8)
+		if err != nil {
+			return out, fmt.Errorf("component %d: %w", i, err)
+		}
+		out[i] = byte(n)
+	}
+	return out, nil
+}
 
 // realityHelloAttempts bounds local ClientHello rebuilds for randomized
 // fingerprints that omit a TLS 1.3 key share on many draws.
@@ -169,6 +185,8 @@ type Reality struct {
 	publicKey   *ecdh.PublicKey
 	spiderX     string
 	spiderY     []int64
+	// clientVer is written to SessionId[0:3]. Override with link ver=/xver=.
+	clientVer [3]byte
 
 	// pqHybrid remembers whether this server authenticated with the
 	// fingerprint's original ClientHello (keeping X25519MLKEM768). Default is
@@ -249,10 +267,26 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 
 	x := &Reality{
 		nextDialer: d,
+		clientVer: [3]byte{
+			Reality_Version_x,
+			Reality_Version_y,
+			Reality_Version_z,
+		},
 	}
 
 	query := u.Query()
 	x.serverName = query.Get("sni")
+	ver := query.Get("ver")
+	if ver == "" {
+		ver = query.Get("xver")
+	}
+	if ver != "" {
+		parsed, perr := parseRealityClientVersion(ver)
+		if perr != nil {
+			return nil, fmt.Errorf("invalid reality ver %q: %w", ver, perr)
+		}
+		x.clientVer = parsed
+	}
 	_, err = hex.Decode(x.shortId[:], []byte(query.Get("sid")))
 	if err != nil {
 		return nil, fmt.Errorf("invalid reality sid")
@@ -372,9 +406,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			hello := uConn.HandshakeState.Hello
 			hello.SessionId = make([]byte, 32)
 			copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
-			hello.SessionId[0] = Reality_Version_x
-			hello.SessionId[1] = Reality_Version_y
-			hello.SessionId[2] = Reality_Version_z
+			hello.SessionId[0] = x.clientVer[0]
+			hello.SessionId[1] = x.clientVer[1]
+			hello.SessionId[2] = x.clientVer[2]
 			hello.SessionId[3] = 0 // reserved
 			binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
 			copy(hello.SessionId[8:], x.shortId[:])

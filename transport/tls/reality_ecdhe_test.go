@@ -163,12 +163,31 @@ func TestNewRealityStripsSpiderScheduleFromSpiderX(t *testing.T) {
 	if !r.pqHybrid.Load() {
 		t.Fatal("expected default REALITY hello to keep the fingerprint hybrid share")
 	}
+	if r.clientVer != [3]byte{Reality_Version_x, Reality_Version_y, Reality_Version_z} {
+		t.Fatalf("default clientVer=%v", r.clientVer)
+	}
 }
 
 
-func TestRealityClientVersionMatchesCurrentXray(t *testing.T) {
-	// xtls/reality checks SessionId[0:3] against MinClientVer after AEAD open.
+func TestRealityClientVersionDefaultIsModernXrayMarker(t *testing.T) {
+	// Default only; links may override with ver=/xver=.
 	if Reality_Version_x != 25 || Reality_Version_y != 10 || Reality_Version_z != 15 {
-		t.Fatalf("Reality_Version=%d.%d.%d, want 25.10.15 (current Xray client marker)", Reality_Version_x, Reality_Version_y, Reality_Version_z)
+		t.Fatalf("default Reality_Version=%d.%d.%d, want 25.10.15", Reality_Version_x, Reality_Version_y, Reality_Version_z)
+	}
+}
+
+func TestNewRealityHonorsVerQuery(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbk := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	link := "reality://example.com:443?pbk=" + pbk + "&sid=0102030405060708&fp=chrome&ver=1.2.3"
+	r, err := NewReality(link, nil)
+	if err != nil {
+		t.Fatalf("NewReality: %v", err)
+	}
+	if r.clientVer != [3]byte{1, 2, 3} {
+		t.Fatalf("clientVer=%v want 1.2.3", r.clientVer)
 	}
 }
