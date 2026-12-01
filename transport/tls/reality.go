@@ -29,7 +29,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -45,6 +47,14 @@ var (
 	Reality_Version_y byte = 8
 	Reality_Version_z byte = 10
 )
+
+// realityHelloAttempts bounds local ClientHello rebuilds for randomized
+// fingerprints that omit a TLS 1.3 key share on many draws.
+const realityHelloAttempts = 16
+
+// realityBothShapesBackoff suppresses probing the alternate ClientHello shape
+// (classic X25519 vs X25519MLKEM768) after both shapes failed.
+const realityBothShapesBackoff = 5 * time.Minute
 
 // realitySealAuth seals the REALITY authentication payload into the ClientHello
 // session ID. Servers always open this payload with AES-GCM (Xray / sing-box),
@@ -74,10 +84,54 @@ type RealityUConn struct {
 	Verified   bool
 }
 
-var p, _ = reflect.TypeOf((*utls.Conn)(nil)).Elem().FieldByName("peerCertificates")
+var (
+	realityPeerCertificatesFieldOnce sync.Once
+	realityPeerCertificatesField     reflect.StructField
+	realityPeerCertificatesFieldErr  error
+)
+
+func realityPeerCertificatesFieldInfo() (reflect.StructField, error) {
+	realityPeerCertificatesFieldOnce.Do(func() {
+		field, ok := reflect.TypeOf((*utls.Conn)(nil)).Elem().FieldByName("peerCertificates")
+		if !ok {
+			realityPeerCertificatesFieldErr = errors.New("REALITY: utls.Conn peerCertificates field unavailable")
+			return
+		}
+		if field.Type != reflect.TypeOf([]*x509.Certificate{}) {
+			realityPeerCertificatesFieldErr = fmt.Errorf(
+				"REALITY: unexpected utls.Conn peerCertificates type: %v",
+				field.Type,
+			)
+			return
+		}
+		realityPeerCertificatesField = field
+	})
+	return realityPeerCertificatesField, realityPeerCertificatesFieldErr
+}
+
+func realityPeerCertificates(conn *utls.Conn) ([]*x509.Certificate, error) {
+	if conn == nil {
+		return nil, errors.New("REALITY: nil uTLS connection")
+	}
+	field, err := realityPeerCertificatesFieldInfo()
+	if err != nil {
+		return nil, err
+	}
+	certs := *(*[]*x509.Certificate)(unsafe.Add(unsafe.Pointer(conn), field.Offset))
+	if len(certs) == 0 {
+		return nil, errors.New("REALITY: missing peer certificates")
+	}
+	return certs, nil
+}
 
 func (c *RealityUConn) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	certs := *(*[]*x509.Certificate)(unsafe.Add(unsafe.Pointer(c.Conn), p.Offset))
+	if c == nil || c.UConn == nil {
+		return errors.New("REALITY: nil uTLS connection")
+	}
+	certs, err := realityPeerCertificates(c.Conn)
+	if err != nil {
+		return err
+	}
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
 		h := hmac.New(sha512.New, c.AuthKey)
 		h.Write(pub)
@@ -109,6 +163,16 @@ type Reality struct {
 	publicKey   *ecdh.PublicKey
 	spiderX     string
 	spiderY     []int64
+
+	// pqHybrid remembers whether this server authenticated with the
+	// fingerprint's original ClientHello (keeping X25519MLKEM768). Default is
+	// the classic shape (dropHybridKeyShare). A failed auth retries the other
+	// shape once; newest REALITY servers require the hybrid share while older
+	// PQ-aware ones reject it.
+	pqHybrid atomic.Bool
+	// pqRetryAfter suppresses the second-shape probe until this UNIX time once
+	// both shapes failed.
+	pqRetryAfter atomic.Int64
 }
 
 // dropHybridKeyShare removes the post-quantum X25519MLKEM768 group from the
@@ -265,10 +329,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
-		// Randomized uTLS parrots omit a TLS 1.3 key share ~60% of the time;
-		// rebuild locally before sending. Chrome/Firefox/Safari land at 100%.
-		const realityHelloAttempts = 16
 		retry := 1
+		retryHybrid := false
+		hybridHello := x.pqHybrid.Load()
 	retryHandshake:
 		uConn := &RealityUConn{}
 		utlsConfig := &utls.Config{
@@ -290,9 +353,12 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 				_ = c.Close()
 				return nil, err
 			}
-			// Strip MLKEM before reading the key share so AuthKey matches
-			// classic X25519 REALITY servers under Chrome Auto fingerprints.
-			dropHybridKeyShare(uConn.UConn)
+			// Classic shape strips MLKEM so AuthKey matches older REALITY
+			// servers. Hybrid shape keeps Chrome Auto's X25519MLKEM768 for
+			// servers that reject the classic hello as a probe.
+			if !hybridHello {
+				dropHybridKeyShare(uConn.UConn)
+			}
 			hello := uConn.HandshakeState.Hello
 			hello.SessionId = make([]byte, 32)
 			copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
@@ -302,9 +368,6 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			hello.SessionId[3] = 0 // reserved
 			binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
 			copy(hello.SessionId[8:], x.shortId[:])
-			// if config.Show {
-			// logrus.Printf("REALITY hello.SessionId[:16]: %v\n", hello.SessionId[:16])
-			// }
 			ecdheKey := realityECDHEKey(&uConn.HandshakeState)
 			if ecdheKey == nil {
 				if retry >= realityHelloAttempts {
@@ -312,9 +375,8 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 					return nil, fmt.Errorf("REALITY: fingerprint %s %s does not provide a usable TLS 1.3 key share", x.fingerprint.Client, x.fingerprint.Version)
 				}
 				retry++
-				goto retryHandshake // retry
+				goto retryHandshake // rebuild hello; underlay stays open
 			}
-			// logrus.Println("OH YEAH", retry)
 			uConn.AuthKey, _ = ecdheKey.ECDH(x.publicKey)
 			if uConn.AuthKey == nil {
 				_ = c.Close()
@@ -329,18 +391,34 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 				return nil, err
 			}
 		}
-		// logrus.Println("00")
 		if err := uConn.HandshakeContext(ctx); err != nil {
 			_ = c.Close()
 			return nil, err
 		}
-		// if config.Show {
-		// 	newError(fmt.Sprintf("REALITY localAddr: %v\tuConn.Verified: %v\n", localAddr, uConn.Verified)).WriteToLog(session.ExportIDToError(ctx))
-		// }
-		// logrus.Println("11", uConn.Verified)
 		if !uConn.Verified {
-			// Trigger spider.
+			// Server answered as the real website: authentication payload was
+			// rejected. Retry once with the other ClientHello shape.
+			if !retryHybrid && (hybridHello || time.Now().Unix() >= x.pqRetryAfter.Load()) {
+				retryHybrid = true
+				hybridHello = !hybridHello
+				_ = c.Close()
+				if next, dialErr := x.nextDialer.DialContext(ctx, network, addr); dialErr == nil {
+					c = next
+					retry = 1
+					goto retryHandshake
+				}
+			}
+			x.pqRetryAfter.Store(time.Now().Add(realityBothShapesBackoff).Unix())
 			go func() {
+				defer func() {
+					if r := recover(); r != nil {
+						logger.Logger.WithFields(map[string]any{
+							"server_name": uConn.ServerName,
+							"panic":       fmt.Sprint(r),
+							"stack":       string(debug.Stack()),
+						}).Error("REALITY: panic in spider goroutine")
+					}
+				}()
 				client := &http.Client{
 					Transport: &http2.Transport{
 						DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
@@ -375,11 +453,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 						req, _ = http.NewRequest("GET", string(prefix)+getPathLocked(paths), nil)
 						maps.Unlock()
 					}
-					req.Header.Set("User-Agent", x.fingerprint.Client) // TODO: User-Agent map
-					// if first && config.Show {
-					// 	newError(fmt.Sprintf("REALITY localAddr: %v\treq.UserAgent(): %v\n", localAddr, req.UserAgent())).WriteToLog(session.ExportIDToError(ctx))
-					// }
-					// logrus.Printf("session %#v", uConn.HandshakeState.Session)
+					req.Header.Set("User-Agent", x.fingerprint.Client)
 					times := 1
 					if !first {
 						times = int(randBetween(x.spiderY[4], x.spiderY[5]))
@@ -404,14 +478,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 							}
 						}
 						req.URL.Path = getPathLocked(paths)
-						// if config.Show {
-						// 	newError(fmt.Sprintf("REALITY localAddr: %v\treq.Referer(): %v\n", localAddr, req.Referer())).WriteToLog(session.ExportIDToError(ctx))
-						// 	newError(fmt.Sprintf("REALITY localAddr: %v\tlen(body): %v\n", localAddr, len(body))).WriteToLog(session.ExportIDToError(ctx))
-						// 	newError(fmt.Sprintf("REALITY localAddr: %v\tlen(paths): %v\n", localAddr, len(paths))).WriteToLog(session.ExportIDToError(ctx))
-						// }
 						maps.Unlock()
 						if !first {
-							time.Sleep(time.Duration(randBetween(x.spiderY[6], x.spiderY[7])) * time.Millisecond) // interval
+							time.Sleep(time.Duration(randBetween(x.spiderY[6], x.spiderY[7])) * time.Millisecond)
 						}
 					}
 				}
@@ -420,11 +489,12 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 				for i := 0; i < concurrency; i++ {
 					go get(false)
 				}
-				// Do not close the connection
 			}()
-			time.Sleep(time.Duration(randBetween(x.spiderY[8], x.spiderY[9])) * time.Millisecond) // return
+			time.Sleep(time.Duration(randBetween(x.spiderY[8], x.spiderY[9])) * time.Millisecond)
 			return nil, errors.New("REALITY: processed invalid connection")
 		}
+		x.pqHybrid.Store(hybridHello)
+		x.pqRetryAfter.Store(0)
 		return uConn, nil
 
 	case "udp":
