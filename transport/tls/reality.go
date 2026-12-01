@@ -34,6 +34,7 @@ import (
 	"unsafe"
 
 	"github.com/tearsful/outbound/netproxy"
+	"github.com/tearsful/outbound/pkg/logger"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
@@ -91,6 +92,66 @@ type Reality struct {
 	publicKey   *ecdh.PublicKey
 	spiderX     string
 	spiderY     []int64
+}
+
+// dropHybridKeyShare removes the post-quantum X25519MLKEM768 group from the
+// ClientHello (key share + supported_groups). REALITY seals auth with the
+// classic X25519 share before the server picks a group; advertising MLKEM
+// makes Chrome-auto fingerprints fail against typical REALITY servers.
+func dropHybridKeyShare(uConn *utls.UConn) {
+	if uConn == nil {
+		return
+	}
+	changed := false
+	for _, ext := range uConn.Extensions {
+		switch e := ext.(type) {
+		case *utls.KeyShareExtension:
+			kept := e.KeyShares[:0]
+			for _, share := range e.KeyShares {
+				if share.Group == utls.X25519MLKEM768 {
+					changed = true
+					continue
+				}
+				kept = append(kept, share)
+			}
+			e.KeyShares = kept
+		case *utls.SupportedCurvesExtension:
+			kept := e.Curves[:0]
+			for _, curve := range e.Curves {
+				if curve == utls.X25519MLKEM768 {
+					changed = true
+					continue
+				}
+				kept = append(kept, curve)
+			}
+			e.Curves = kept
+		}
+	}
+	if !changed {
+		return
+	}
+	if err := uConn.BuildHandshakeState(); err != nil {
+		logger.Logger.WithError(err).Warn("REALITY: failed to rebuild ClientHello without X25519MLKEM768")
+	}
+}
+
+// realityECDHEKey returns the TLS 1.3 ECDHE private key used by REALITY.
+// Newer uTLS versions populate KeyShareKeys and may leave the deprecated
+// EcdheKey field unset (Chrome Auto + MLKEM), which previously surfaced as
+// "nil ecdheKey" after every dial.
+func realityECDHEKey(state *utls.PubClientHandshakeState) *ecdh.PrivateKey {
+	if state == nil {
+		return nil
+	}
+	if keyShareKeys := state.State13.KeyShareKeys; keyShareKeys != nil {
+		if keyShareKeys.Ecdhe != nil {
+			return keyShareKeys.Ecdhe
+		}
+		if keyShareKeys.MlkemEcdhe != nil {
+			return keyShareKeys.MlkemEcdhe
+		}
+	}
+	return state.State13.EcdheKey // nolint:staticcheck
 }
 
 func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
@@ -201,6 +262,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			if err != nil {
 				return nil, err
 			}
+			// Strip MLKEM before reading the key share so AuthKey matches
+			// classic X25519 REALITY servers under Chrome Auto fingerprints.
+			dropHybridKeyShare(uConn.UConn)
 			hello := uConn.HandshakeState.Hello
 			hello.SessionId = make([]byte, 32)
 			copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
@@ -213,7 +277,8 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			// if config.Show {
 			// logrus.Printf("REALITY hello.SessionId[:16]: %v\n", hello.SessionId[:16])
 			// }
-			if uConn.HandshakeState.State13.EcdheKey == nil {
+			ecdheKey := realityECDHEKey(&uConn.HandshakeState)
+			if ecdheKey == nil {
 				// logrus.Println("wtf", retry, addr)
 				if retry > 2 {
 					return nil, errors.New("nil ecdheKey")
@@ -222,7 +287,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 				goto retryHandshake // retry
 			}
 			// logrus.Println("OH YEAH", retry)
-			uConn.AuthKey, _ = uConn.HandshakeState.State13.EcdheKey.ECDH(x.publicKey)
+			uConn.AuthKey, _ = ecdheKey.ECDH(x.publicKey)
 			if uConn.AuthKey == nil {
 				return nil, errors.New("REALITY: SharedKey == nil")
 			}
