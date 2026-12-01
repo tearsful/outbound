@@ -4,7 +4,7 @@ go 1.24
 
 toolchain go1.24.4
 
-// Version v0.3.33 - VLESS Xray-core Enhancement
+// Version v0.3.34 - VLESS Xray-core Enhancement
 // Added support for:
 // - XHTTP transport protocol
 // - Post-Quantum Encryption (ML-KEM 768 + X25519)

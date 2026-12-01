@@ -303,6 +303,19 @@ func (d *Dialer) handshakePQE(conn netproxy.Conn) (netproxy.Conn, error) {
 	return d.pqeEncryption.Handshake(conn)
 }
 
+// PQEncryptionEnabled reports whether the dialer has an initialized PQ tunnel.
+func (d *Dialer) PQEncryptionEnabled() bool {
+	return d != nil && d.pqeEncryption != nil
+}
+
+// EncryptionParam returns the raw encryption= value.
+func (d *Dialer) EncryptionParam() string {
+	if d == nil {
+		return ""
+	}
+	return d.encryption
+}
+
 func (d *Dialer) DialTcp(ctx context.Context, addr string) (c netproxy.Conn, err error) {
 	return d.DialContext(ctx, "tcp", addr)
 }

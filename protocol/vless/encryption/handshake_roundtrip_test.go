@@ -147,6 +147,52 @@ func TestHandshakeRoundTripMLKEM(t *testing.T) {
 	}
 }
 
+func TestHandshakeRoundTripRandomXorMode(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &ServerInstance{}
+	if err := server.Init([][]byte{priv.Bytes()}, 2, 1, 0, deterministicPadding); err != nil {
+		t.Fatalf("server init: %v", err)
+	}
+	defer server.Close()
+
+	addr, stop := serveOne(t, server, func(sc *CommonConn) error {
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(sc, buf); err != nil {
+			return err
+		}
+		_, err := sc.Write([]byte("ok!!"))
+		return err
+	})
+	defer stop()
+
+	client := &ClientInstance{}
+	if err := client.Init([][]byte{priv.PublicKey().Bytes()}, 2, 1, deterministicPadding); err != nil {
+		t.Fatalf("client init: %v", err)
+	}
+	raw, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	cc, err := client.Handshake(raw)
+	if err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	if _, err := cc.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(cc, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "ok!!" {
+		t.Fatalf("got %q", buf)
+	}
+}
+
 func TestHandshakeRoundTripXorPubDualKey(t *testing.T) {
 	priv1, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {

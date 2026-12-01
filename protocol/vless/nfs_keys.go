@@ -2,6 +2,7 @@ package vless
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"sync"
 )
@@ -48,6 +49,9 @@ func ParseNfsPKeysCSVBase64(csv string) ([][]byte, error) {
 			} else {
 				return nil, err
 			}
+		}
+		if len(b) != 32 && len(b) != 1184 {
+			return nil, fmt.Errorf("unsupported nfs key length: %d (want 32 or 1184)", len(b))
 		}
 		keys = append(keys, b)
 	}
