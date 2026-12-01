@@ -281,14 +281,14 @@ func (d *Dialer) ensurePQE(extraKeys [][]byte) error {
 			keys = cached
 		}
 	}
-	if len(keys) == 0 {
-		return fmt.Errorf("missing nfs public keys for %s", d.encryption)
-	}
+	// keys 可为空：NewPostQuantumEncryption 会再从 encryption= 串解析内嵌公钥
 	pqe, err := encryption.NewPostQuantumEncryption(d.encryption, keys, d.pqePadding)
 	if err != nil {
 		return err
 	}
-	d.nfsKeys = keys
+	if len(keys) > 0 {
+		d.nfsKeys = keys
+	}
 	d.pqeEncryption = pqe
 	return nil
 }
@@ -351,6 +351,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 		if encryption.IsMLKEMEncryption(d.encryption) {
 			conn, err = d.handshakePQE(conn)
 			if err != nil {
+				_ = conn.Close()
 				return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
 			}
 		}
@@ -363,6 +364,7 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			Level:      d.level,
 		}, d.key)
 		if err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 		// 支持更多的 XTLS 流控制类型
@@ -434,7 +436,7 @@ func (d *Dialer) dialXHTTP(ctx context.Context, magicNetwork netproxy.MagicNetwo
 	if encryption.IsMLKEMEncryption(d.encryption) {
 		conn, err = d.handshakePQE(conn)
 		if err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
 		}
 	}
@@ -447,6 +449,7 @@ func (d *Dialer) dialXHTTP(ctx context.Context, magicNetwork netproxy.MagicNetwo
 		Level:      d.level,
 	}, d.key)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	return conn, nil
