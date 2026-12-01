@@ -74,12 +74,13 @@ func TestVLESSXHTTPAcceptsIPProxyAddress(t *testing.T) {
 }
 
 func TestVLESSPostQuantumEncryption(t *testing.T) {
-	// 测试 Post-Quantum Encryption 支持
+	// 测试 Post-Quantum Encryption 支持（encryption 串内必须带 NFS 公钥）
+	enc := "mlkem768x25519plus.native.0rtt.gc5WW3UZ3C6iFcI0yC_CY_2Mbre8FaiV_jgQtn2epjo"
 	header := protocol.Header{
 		ProxyAddress: "example.com:443",
 		Password:     "test-uuid",
 		Feature1:     "xtls-rprx-vision",
-		Feature2:     "mlkem768x25519plus.native.0rtt",
+		Feature2:     enc,
 		IsClient:     true,
 	}
 
@@ -93,8 +94,8 @@ func TestVLESSPostQuantumEncryption(t *testing.T) {
 	}
 
 	// 验证加密模式
-	if dialer.(*Dialer).encryption != "mlkem768x25519plus.native.0rtt" {
-		t.Errorf("Expected encryption 'mlkem768x25519plus.native.0rtt', got '%s'", dialer.(*Dialer).encryption)
+	if dialer.(*Dialer).encryption != enc {
+		t.Errorf("Expected encryption %q, got %q", enc, dialer.(*Dialer).encryption)
 	}
 
 	// 验证 Post-Quantum Encryption 实例
@@ -202,7 +203,7 @@ func TestVLESSEncryptionModes(t *testing.T) {
 	// 测试支持的加密模式
 	encryptionModes := []string{
 		EncryptionNone,
-		EncryptionMLKEM768X25519Plus,
+		"mlkem768x25519plus.native.0rtt.gc5WW3UZ3C6iFcI0yC_CY_2Mbre8FaiV_jgQtn2epjo",
 	}
 
 	for _, encryptionMode := range encryptionModes {

@@ -313,21 +313,20 @@ func (s *V2Ray) Dialer(option *dialer.ExtraOption, nextDialer netproxy.Dialer) (
 		return nil, nil, fmt.Errorf("%w: network: %v", dialer.UnexpectedFieldErr, s.Net)
 	}
 
-	// 解析 encryption 中的 .0rtt.<token>
+	// 保留完整 encryption（含 NFS 公钥）；同时抽出 .0rtt./.1rtt. 后的 remnant 供兼容解析
 	baseEnc := s.Encryption
-	var o0rtt string
-	if strings.Contains(s.Encryption, ".0rtt.") {
-		parts := strings.SplitN(s.Encryption, ".0rtt.", 2)
-		baseEnc = parts[0] + ".0rtt"
-		if len(parts) == 2 {
-			o0rtt = parts[1]
-			s.O0rttToken = o0rtt
-		}
-	}
-
 	extra := map[string]string{}
-	if o0rtt != "" {
-		extra["o0rtt"] = o0rtt
+	for _, marker := range []string{".0rtt.", ".1rtt."} {
+		if strings.Contains(s.Encryption, marker) {
+			parts := strings.SplitN(s.Encryption, marker, 2)
+			if len(parts) == 2 && parts[1] != "" {
+				extra["encryption_remnant"] = parts[1]
+				// 兼容旧字段名：历史上误把密钥塞进 o0rtt
+				extra["o0rtt"] = parts[1]
+				s.O0rttToken = parts[1]
+			}
+			break
+		}
 	}
 	if s.Pqv != "" {
 		extra["pqv"] = s.Pqv

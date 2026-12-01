@@ -28,7 +28,7 @@ func (c *NfsKeyCache) Set(server string, keys [][]byte) {
 }
 
 // ParseNfsPKeysCSVBase64 解析以逗号分隔的 base64url 键列表
-// 每个元素应为单个公钥（X25519 32 字节或 ML-KEM768 1088 字节）的 base64url 表示
+// 每个元素应为单个公钥（X25519 32 字节或 ML-KEM768 封装公钥 1184 字节）的 base64url 表示
 func ParseNfsPKeysCSVBase64(csv string) ([][]byte, error) {
 	if strings.TrimSpace(csv) == "" {
 		return nil, nil

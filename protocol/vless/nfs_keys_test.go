@@ -8,10 +8,10 @@ import (
 )
 
 func TestParseNfsPKeysCSVBase64(t *testing.T) {
-	// 准备两个 key（32 与 1088 字节的占位）
+	// 准备两个 key（32 与 1184 字节的占位；CSV 解析本身不校验曲线/ML-KEM）
 	k1 := make([]byte, 32)
 	k1[0] = 1
-	k2 := make([]byte, 1088)
+	k2 := make([]byte, 1184)
 	k2[0] = 2
 	csv := base64.RawURLEncoding.EncodeToString(k1) + "," + base64.RawURLEncoding.EncodeToString(k2)
 
@@ -25,7 +25,7 @@ func TestParseNfsPKeysCSVBase64(t *testing.T) {
 	if len(keys[0]) != 32 || keys[0][0] != 1 {
 		t.Fatalf("unexpected key[0]")
 	}
-	if len(keys[1]) != 1088 || keys[1][0] != 2 {
+	if len(keys[1]) != 1184 || keys[1][0] != 2 {
 		t.Fatalf("unexpected key[1]")
 	}
 }

@@ -118,12 +118,50 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 		}
 	}
 
-	// 初始化 Post-Quantum Encryption（如果支持）
+	// 读取 pqv / 0-RTT remnant / NfsPKeys（密钥可能在 Extra 或 encryption 串内）
+	var o0rttToken, pqv string
+	var nfsPKeysCsv, encryptionRemnant string
+	if header.Extra != nil {
+		if v, ok := header.Extra["o0rtt"]; ok {
+			o0rttToken = v
+		}
+		if v, ok := header.Extra["pqv"]; ok {
+			pqv = v
+		}
+		if v, ok := header.Extra["NfsPKeys"]; ok {
+			nfsPKeysCsv = v
+		}
+		if v, ok := header.Extra["encryption_remnant"]; ok {
+			encryptionRemnant = v
+		}
+	}
+
+	var parsedNfsKeys [][]byte
+	if keys, err := ParseNfsPKeysCSVBase64(nfsPKeysCsv); err == nil {
+		parsedNfsKeys = keys
+	}
+	if len(parsedNfsKeys) == 0 && encryptionRemnant != "" {
+		if keys, err := encryption.ParseNfsPKeysDotBase64(encryptionRemnant); err == nil {
+			parsedNfsKeys = keys
+		}
+	}
+	// 兼容：旧链路把 encryption 密钥误塞进 o0rtt
+	if len(parsedNfsKeys) == 0 && o0rttToken != "" {
+		if keys, err := encryption.ParseNfsPKeysDotBase64(o0rttToken); err == nil && len(keys) > 0 {
+			parsedNfsKeys = keys
+			o0rttToken = ""
+		}
+	}
+
+	// 初始化 Post-Quantum Encryption（Xray 兼容：密钥来自 encryption 串或 Extra）
 	var pqeEncryption *encryption.PostQuantumEncryption
-	if encryptionMode == EncryptionMLKEM768X25519Plus {
-		pqeEncryption, err = encryption.NewPostQuantumEncryption(encryptionMode)
+	if encryption.IsMLKEMEncryption(encryptionMode) {
+		pqeEncryption, err = encryption.NewPostQuantumEncryption(encryptionMode, parsedNfsKeys, "")
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize post-quantum encryption: %v", err)
+		}
+		if cfg, perr := encryption.ParseClientEncryption(encryptionMode); perr == nil && len(cfg.NfsPKeys) > 0 {
+			parsedNfsKeys = cfg.NfsPKeys
 		}
 	}
 
@@ -137,6 +175,14 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 				if err != nil {
 					return nil, fmt.Errorf("failed to initialize MLDSA65 auth: %v", err)
 				}
+			}
+		}
+	}
+	// pqv（1952 字节）是 MLDSA65 验签公钥；仅在尚未通过 Feature4/5 初始化时尝试
+	if mldsa65Auth == nil && pqv != "" && header.Feature4 != nil {
+		if seed, ok := header.Feature4.(string); ok && seed != "" {
+			if auth, aerr := encryption.NewMLDSA65AuthFromBase64(seed, pqv); aerr == nil {
+				mldsa65Auth = auth
 			}
 		}
 	}
@@ -175,27 +221,6 @@ func NewDialer(nextDialer netproxy.Dialer, header protocol.Header) (netproxy.Dia
 				xhttpConfig.AllowInsecure = true
 			}
 		}
-	}
-
-	// 读取 pqv 与 0-RTT token
-	var o0rttToken, pqv string
-	var nfsPKeysCsv string
-	if header.Extra != nil {
-		if v, ok := header.Extra["o0rtt"]; ok {
-			o0rttToken = v
-		}
-		if v, ok := header.Extra["pqv"]; ok {
-			pqv = v
-		}
-		if v, ok := header.Extra["NfsPKeys"]; ok {
-			nfsPKeysCsv = v
-		}
-	}
-
-	// 解析 NfsPKeys (可选，从订阅/链接或后续首次握手发现)
-	var parsedNfsKeys [][]byte
-	if keys, err := ParseNfsPKeysCSVBase64(nfsPKeysCsv); err == nil {
-		parsedNfsKeys = keys
 	}
 
 	return &Dialer{
@@ -263,31 +288,19 @@ func (d *Dialer) DialContext(ctx context.Context, network string, addr string) (
 			return nil, err
 		}
 
-		// 如果使用 Post-Quantum Encryption，执行握手
+		// 如果使用 Post-Quantum Encryption，执行握手并替换底层连接
 		if d.pqeEncryption != nil {
-			// 准备 NfsPKeys：优先本地缓存/传入，其次可在后续链路中通过 Reality+xhttp 获取
-			serverPublicKeys := d.nfsKeys
-			if len(serverPublicKeys) == 0 {
-				if cached, ok := defaultNfsKeyCache.Get(d.proxyAddress); ok {
-					serverPublicKeys = cached
-				}
-			}
-			session, err := d.pqeEncryption.Handshake(conn, serverPublicKeys)
+			conn, err = d.pqeEncryption.Handshake(conn)
 			if err != nil {
 				return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
 			}
-			// TODO: 若首次握手服务端返回 NfsPKeys，应当提取并缓存
-			if len(serverPublicKeys) != 0 {
-				defaultNfsKeyCache.Set(d.proxyAddress, serverPublicKeys)
-			}
-			_ = session
 		}
 
 		conn, err = NewConn(conn, Metadata{
 			Metadata:   vmess.Metadata{Metadata: mdata, Network: magicNetwork.Network},
 			Flow:       d.flow,
 			Mux:        magicNetwork.Network == "udp" && d.xudp,
-			Encryption: d.encryption,
+			Encryption: EncryptionNone, // PQ 是隧道层；VLESS framing 仍为 none
 			Level:      d.level,
 		}, d.key)
 		if err != nil {
@@ -359,25 +372,18 @@ func (d *Dialer) dialXHTTP(ctx context.Context, magicNetwork netproxy.MagicNetwo
 	}
 
 	if d.pqeEncryption != nil {
-		serverPublicKeys := d.nfsKeys
-		if len(serverPublicKeys) == 0 {
-			if cached, ok := defaultNfsKeyCache.Get(d.proxyAddress); ok {
-				serverPublicKeys = cached
-			}
-		}
-		session, err := d.pqeEncryption.Handshake(conn, serverPublicKeys)
+		conn, err = d.pqeEncryption.Handshake(conn)
 		if err != nil {
 			conn.Close()
 			return nil, fmt.Errorf("post-quantum encryption handshake failed: %v", err)
 		}
-		_ = session
 	}
 
 	conn, err = NewConn(conn, Metadata{
 		Metadata:   vmess.Metadata{Metadata: mdata, Network: magicNetwork.Network},
 		Flow:       d.flow,
 		Mux:        magicNetwork.Network == "udp" && d.xudp,
-		Encryption: d.encryption,
+		Encryption: EncryptionNone, // PQ 是隧道层；VLESS framing 仍为 none
 		Level:      d.level,
 	}, d.key)
 	if err != nil {
