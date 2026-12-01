@@ -219,7 +219,12 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 		return nil, fmt.Errorf(`invalid "spiderX": %v`, x.spiderX)
 	}
 	x.spiderY = make([]int64, 10)
-	tmpU, _ := url.Parse(x.spiderX)
+	// spiderX comes from the subscription (?spx=); reject malformed values at
+	// load time instead of panicking when cover-traffic GETs are built.
+	tmpU, err := url.Parse(x.spiderX)
+	if err != nil {
+		return nil, fmt.Errorf("REALITY: invalid spiderX %q: %w", x.spiderX, err)
+	}
 	q := tmpU.Query()
 	parse := func(param string, index int) {
 		if q.Get(param) != "" {
@@ -239,7 +244,9 @@ func NewReality(s string, d netproxy.Dialer) (*Reality, error) {
 	parse("t", 4) // times
 	parse("i", 6) // interval
 	parse("r", 8) // return
-	u.RawQuery = q.Encode()
+	// Strip spider schedule params from spiderX itself (cover-traffic path),
+	// not from the outer dial URL in u.
+	tmpU.RawQuery = q.Encode()
 	x.spiderX = tmpU.String()
 	// x.infoWriter = logger.Logger.WriterLevel(logrus.TraceLevel)
 	// logrus.Printf("%#v", x)
@@ -258,7 +265,10 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 		if err != nil {
 			return nil, fmt.Errorf("[REALITY]: dial to %s: %w", addr, err)
 		}
-		retry := 0
+		// Randomized uTLS parrots omit a TLS 1.3 key share ~60% of the time;
+		// rebuild locally before sending. Chrome/Firefox/Safari land at 100%.
+		const realityHelloAttempts = 16
+		retry := 1
 	retryHandshake:
 		uConn := &RealityUConn{}
 		utlsConfig := &utls.Config{
@@ -277,6 +287,7 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 		{
 			err = uConn.BuildHandshakeState()
 			if err != nil {
+				_ = c.Close()
 				return nil, err
 			}
 			// Strip MLKEM before reading the key share so AuthKey matches
@@ -296,9 +307,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			// }
 			ecdheKey := realityECDHEKey(&uConn.HandshakeState)
 			if ecdheKey == nil {
-				// logrus.Println("wtf", retry, addr)
-				if retry > 2 {
-					return nil, errors.New("nil ecdheKey")
+				if retry >= realityHelloAttempts {
+					_ = c.Close()
+					return nil, fmt.Errorf("REALITY: fingerprint %s %s does not provide a usable TLS 1.3 key share", x.fingerprint.Client, x.fingerprint.Version)
 				}
 				retry++
 				goto retryHandshake // retry
@@ -306,17 +317,21 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			// logrus.Println("OH YEAH", retry)
 			uConn.AuthKey, _ = ecdheKey.ECDH(x.publicKey)
 			if uConn.AuthKey == nil {
+				_ = c.Close()
 				return nil, errors.New("REALITY: SharedKey == nil")
 			}
 			if _, err := hkdf.New(sha256.New, uConn.AuthKey, hello.Random[:20], []byte("REALITY")).Read(uConn.AuthKey); err != nil {
+				_ = c.Close()
 				return nil, err
 			}
 			if err := realitySealAuth(hello, uConn.AuthKey); err != nil {
+				_ = c.Close()
 				return nil, err
 			}
 		}
 		// logrus.Println("00")
 		if err := uConn.HandshakeContext(ctx); err != nil {
+			_ = c.Close()
 			return nil, err
 		}
 		// if config.Show {

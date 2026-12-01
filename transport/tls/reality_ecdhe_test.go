@@ -1,6 +1,8 @@
 package tls
 
 import (
+	"strings"
+	"encoding/base64"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -135,5 +137,27 @@ func TestRealitySealAuthUsesAESGCMRegardlessOfCipherSuites(t *testing.T) {
 	}
 	if !bytes.Equal(got, wantPayload) {
 		t.Fatalf("auth payload mismatch: got %x want %x", got, wantPayload)
+	}
+}
+
+func TestNewRealityStripsSpiderScheduleFromSpiderX(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbk := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	link := "reality://example.com:443?pbk=" + pbk + "&sid=0102030405060708&fp=chrome&spx=%2Fpath%3Fp%3D1-2%26c%3D3"
+	r, err := NewReality(link, nil)
+	if err != nil {
+		t.Fatalf("NewReality: %v", err)
+	}
+	if strings.Contains(r.spiderX, "p=") || strings.Contains(r.spiderX, "c=") {
+		t.Fatalf("spider schedule leaked into spiderX: %q", r.spiderX)
+	}
+	if !strings.HasPrefix(r.spiderX, "/path") {
+		t.Fatalf("unexpected spiderX %q", r.spiderX)
+	}
+	if r.spiderY[0] != 1 || r.spiderY[1] != 2 || r.spiderY[2] != 3 || r.spiderY[3] != 3 {
+		t.Fatalf("unexpected spiderY %#v", r.spiderY)
 	}
 }
