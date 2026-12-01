@@ -36,7 +36,6 @@ import (
 	"github.com/tearsful/outbound/netproxy"
 	"github.com/tearsful/outbound/pkg/logger"
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/net/http2"
 )
@@ -47,8 +46,26 @@ var (
 	Reality_Version_z byte = 10
 )
 
-//go:linkname aesgcmPreferred github.com/refraction-networking/utls.aesgcmPreferred
-func aesgcmPreferred(ciphers []uint16) bool
+// realitySealAuth seals the REALITY authentication payload into the ClientHello
+// session ID. Servers always open this payload with AES-GCM (Xray / sing-box),
+// regardless of which AEAD the fingerprint offers first. Deriving ChaCha20 from
+// aesgcmPreferred(hello.CipherSuites) breaks randomized fingerprints.
+func realitySealAuth(hello *utls.PubClientHelloMsg, authKey []byte) error {
+	if hello == nil {
+		return errors.New("REALITY: nil ClientHello")
+	}
+	block, err := aes.NewCipher(authKey)
+	if err != nil {
+		return fmt.Errorf("REALITY: build AES block: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return fmt.Errorf("REALITY: build AES-GCM: %w", err)
+	}
+	aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
+	copy(hello.Raw[39:], hello.SessionId)
+	return nil
+}
 
 type RealityUConn struct {
 	*utls.UConn
@@ -294,18 +311,9 @@ func (x *Reality) DialContext(ctx context.Context, network, addr string) (c netp
 			if _, err := hkdf.New(sha256.New, uConn.AuthKey, hello.Random[:20], []byte("REALITY")).Read(uConn.AuthKey); err != nil {
 				return nil, err
 			}
-			var aead cipher.AEAD
-			if aesgcmPreferred(hello.CipherSuites) {
-				block, _ := aes.NewCipher(uConn.AuthKey)
-				aead, _ = cipher.NewGCM(block)
-			} else {
-				aead, _ = chacha20poly1305.New(uConn.AuthKey)
+			if err := realitySealAuth(hello, uConn.AuthKey); err != nil {
+				return nil, err
 			}
-			// if config.Show {
-			// logrus.Printf("REALITY uConn.AuthKey[:16]: %v\tAEAD: %T\n", uConn.AuthKey[:16], aead)
-			// }
-			aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
-			copy(hello.Raw[39:], hello.SessionId)
 		}
 		// logrus.Println("00")
 		if err := uConn.HandshakeContext(ctx); err != nil {

@@ -1,8 +1,12 @@
 package tls
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -70,5 +74,66 @@ func TestDropHybridKeyShareLeavesClassicX25519(t *testing.T) {
 	dropHybridKeyShare(uConn)
 	if key := realityECDHEKey(&uConn.HandshakeState); key == nil {
 		t.Fatal("expected usable ECDHE key after dropping MLKEM share")
+	}
+	for _, ext := range uConn.Extensions {
+		switch e := ext.(type) {
+		case *utls.KeyShareExtension:
+			for _, share := range e.KeyShares {
+				if share.Group == utls.X25519MLKEM768 {
+					t.Fatal("X25519MLKEM768 key share still present after drop")
+				}
+			}
+		case *utls.SupportedCurvesExtension:
+			for _, curve := range e.Curves {
+				if curve == utls.X25519MLKEM768 {
+					t.Fatal("X25519MLKEM768 curve still present after drop")
+				}
+			}
+		}
+	}
+}
+
+func TestRealitySealAuthUsesAESGCMRegardlessOfCipherSuites(t *testing.T) {
+	authKey := make([]byte, 32)
+	for i := range authKey {
+		authKey[i] = byte(i + 1)
+	}
+	hello := &utls.PubClientHelloMsg{
+		Raw:          make([]byte, 128),
+		Random:       make([]byte, 32),
+		SessionId:    make([]byte, 32),
+		CipherSuites: []uint16{utls.TLS_CHACHA20_POLY1305_SHA256, utls.TLS_AES_128_GCM_SHA256},
+	}
+	for i := range hello.Random {
+		hello.Random[i] = byte(0x40 + i)
+	}
+	hello.SessionId[0], hello.SessionId[1], hello.SessionId[2] = 1, 8, 10
+	binary.BigEndian.PutUint32(hello.SessionId[4:], 0x11223344)
+	copy(hello.SessionId[8:], []byte{1, 2, 3, 4, 5, 6, 7, 8})
+	wantPayload := append([]byte(nil), hello.SessionId[:16]...)
+
+	if err := realitySealAuth(hello, authKey); err != nil {
+		t.Fatalf("seal REALITY auth: %v", err)
+	}
+	if !bytes.Equal(hello.Raw[39:71], hello.SessionId) {
+		t.Fatal("sealed session ID was not copied into the raw ClientHello")
+	}
+
+	ciphertext := append([]byte(nil), hello.Raw[39:71]...)
+	clear(hello.Raw[39:71])
+	block, err := aes.NewCipher(authKey)
+	if err != nil {
+		t.Fatalf("build AES block: %v", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("build AES-GCM: %v", err)
+	}
+	got, err := aead.Open(nil, hello.Random[20:], ciphertext, hello.Raw)
+	if err != nil {
+		t.Fatalf("server could not open REALITY auth payload with AES-GCM: %v", err)
+	}
+	if !bytes.Equal(got, wantPayload) {
+		t.Fatalf("auth payload mismatch: got %x want %x", got, wantPayload)
 	}
 }
